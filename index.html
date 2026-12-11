@@ -32,6 +32,7 @@
 <section id="login" class="panel" hidden>
 <h2>管理員登入</h2><p class="muted">只供已獲授權管理員使用</p>
 <form id="loginForm"><label for="email">電郵地址</label><input id="email" type="email" autocomplete="username" required><label for="password">密碼</label><input id="password" type="password" autocomplete="current-password" required><p><button id="loginButton" type="submit">登入</button></p></form>
+<button id="retrySession" type="button" class="secondary" hidden>重新確認登入狀態</button>
 <p id="loginMessage" class="message" role="status" aria-live="polite"></p><p class="muted">如出現網絡錯誤，請先確認 Safari 可連接 Supabase；請勿將密碼或金鑰傳送給任何人。</p>
 </section>
 <section id="app" hidden>
@@ -209,7 +210,7 @@ let loadingStudents=false, savingStudent=false, deletingStudent=false, signingIn
 const configured = /^https:\/\/[a-z0-9-]+\.supabase\.co\/?$/i.test(SUPABASE_URL) &&
   SUPABASE_PUBLISHABLE_KEY.startsWith('sb_publishable_') && SUPABASE_PUBLISHABLE_KEY.length > 25 &&
   ADMIN_UID.length===36 && SUPABASE_URL !== 'https://ozfpjdpwftdcmkvjwnhf.supabase.co' && ADMIN_UID !== '9b4ad845-9491-4c30-84b4-be0db7d2a103';
-let db, currentUser = null, students = [], editingId = null;
+let db, currentUser = null, students = [], editingId = null, onStudentRosterLoaded=()=>{};
 const show = id => { for (const name of ['setup','login','app']) $(name).hidden = name !== id; };
 const say = (id, text, ok=false) => { $(id).textContent=text; $(id).className=ok?'message ok':'message'; };
 function resetForm(){ editingId=null; $('studentForm').reset(); $('fee').value='0'; $('formTitle').textContent='新增學生'; $('cancelButton').hidden=true; }
@@ -271,14 +272,16 @@ async function loadStudents(){
  loadingStudents=true; $('refreshButton').disabled=true; $('exportButton').disabled=true;
  $('studentList').textContent='正在載入…';
  try {
+  const user=currentUser;
   const all=[]; const pageSize=500;
   for(let offset=0;;offset+=pageSize){
    const {data,error}=await timeout(db.from('students').select('id,student_name,class_name,monthly_fee,enrollment_date,status,notes').order('student_name').order('id').range(offset,offset+pageSize-1));
    if(error) throw error;
+   if(currentUser!==user)return;
    all.push(...(data||[]));
    if(!data || data.length<pageSize) break;
   }
-  students=all; displayStudents(); if(typeof updateEnrollmentOptions==='function')updateEnrollmentOptions(); if(typeof classesLoaded!=='undefined' && classesLoaded && typeof displayClasses==='function')displayClasses(); say('listMessage','資料已更新。',true);
+  students=all; displayStudents(); onStudentRosterLoaded(); say('listMessage','資料已更新。',true);
  } catch(err){
   // Never export stale or partial data after a failed refresh.
   students=[]; ['count','totalStudents','activeStudents','inactiveStudents','totalClasses','resultCount'].forEach(id=>$(id).textContent='—');
@@ -286,60 +289,64 @@ async function loadStudents(){
   say('listMessage','資料未完整載入，已暫停 CSV 匯出。');
  } finally {loadingStudents=false;$('refreshButton').disabled=false;$('exportButton').disabled=students.length===0;}
 }
-async function refreshAuth(){
- const {data,error}=await timeout(db.auth.getUser());
- if(error || !data?.user){
-  currentUser=null;
-  students=[];
-  show('login');
-
-  const missingSession =
-    error?.name === 'AuthSessionMissingError' ||
-    /auth session missing/i.test(error?.message || '');
-
-  if(error && !missingSession){
-    say('loginMessage','無法驗證登入狀態：'+errorText(error));
-  } else {
-    say('loginMessage','');
-  }
-  return;
-}
- if(data.user.id!==ADMIN_UID){
-  currentUser=null;students=[];show('login');say('loginMessage','此帳戶未獲管理員授權，請使用指定管理員帳戶。');
-  await timeout(db.auth.signOut()).catch(()=>{}); return;
- }
- currentUser=data.user;$('who').textContent=currentUser.email||'已登入';show('app');await loadStudents();await loadClasses();
-}
 if(!configured){show('setup');}
 else if(!window.supabase){show('setup');$('setup').querySelector('p').textContent='無法載入 Supabase 程式庫，請檢查網絡後重新整理。';}
 else{
- db = window.supabase.createClient(
-  SUPABASE_URL,
-  SUPABASE_PUBLISHABLE_KEY
-);
+ const dbClient = window.supabase.createClient(
+   SUPABASE_URL, SUPABASE_PUBLISHABLE_KEY,
+   {auth:{persistSession:true,autoRefreshToken:true}}
+ );
+ db=dbClient;
+ let authCheck=null, authEpoch=0;
 
-// This test is informational only. A 401/403 is a server response, not a network failure.
-// Avoid calling this on every page load: browser/CORS behaviour may mislead diagnostics.
-async function testConnection() {
-  try {
-    const response = await fetch(SUPABASE_URL + '/auth/v1/health', {
-      method: 'GET', cache: 'no-store',
-      headers: { apikey: SUPABASE_PUBLISHABLE_KEY }
-    });
-    return 'Supabase 已回應（HTTP ' + response.status + '）。';
-  } catch (_) {
-    return '瀏覽器無法連接 Supabase。請檢查網絡、VPN、內容阻擋器或 Safari 設定。';
-  }
-}
-async function startApp() {
-  show('login');
-  try { await refreshAuth(); }
-  catch (_) { show('login'); say('loginMessage', '無法檢查登入狀態，請檢查網絡連線後重試。'); }
-}
-startApp();
- db.auth.onAuthStateChange((event)=>{if(event==='SIGNED_OUT'){currentUser=null;students=[];classes=[];enrollments=[];classesLoaded=false;resetForm();resetClassForm();clearAttendanceView();clearMakeupState();clearTuitionState();show('login');}});
+ function clearSignedInState(){
+   authEpoch++;
+   currentUser=null;students=[];classes=[];enrollments=[];classesLoaded=false;
+   $('who').textContent='';$('exportButton').disabled=true;
+   resetForm();resetClassForm();clearAttendanceView();clearMakeupState();clearTuitionState();
+   show('login');
+ }
+
+ function refreshAuth(){
+   if(authCheck)return authCheck;
+   const epoch=authEpoch;
+   $('retrySession').hidden=true;
+   $('loginButton').disabled=true;
+   say('loginMessage','正在確認登入狀態…');
+   authCheck=(async()=>{
+     try{
+       const {data,error}=await timeout(db.auth.getUser());
+       if(epoch!==authEpoch)return;
+       const missing=error?.name==='AuthSessionMissingError'||/auth session missing/i.test(error?.message||'');
+       if(error&&!missing)throw error;
+       if(!data?.user){
+         show('login');say('loginMessage','');return;
+       }
+       if(data.user.id!==ADMIN_UID){
+         clearSignedInState();
+         await timeout(db.auth.signOut({scope:'local'})).catch(()=>{});
+         say('loginMessage','此帳戶未獲管理員授權，請使用指定管理員帳戶。');
+         return;
+       }
+       currentUser=data.user;$('who').textContent=currentUser.email||'已登入';
+       say('loginMessage','');show('app');
+       await Promise.all([loadStudents(),loadClasses()]);
+     }catch(err){
+       if(epoch!==authEpoch)return;
+       // A failed server check isn't proof that the saved login expired.
+       // Keep the app closed and allow verification to retry without signing out.
+       show('login');$('retrySession').hidden=false;
+       say('loginMessage','無法確認登入狀態：'+errorText(err)+' 可先重新確認，毋須重新輸入密碼。');
+     }finally{
+       authCheck=null;
+       $('loginButton').disabled=signingIn;
+     }
+   })();
+   return authCheck;
+ }
+ $('retrySession').addEventListener('click',()=>void refreshAuth());
  $('loginForm').addEventListener('submit',async e=>{
-  e.preventDefault();if(signingIn)return;signingIn=true;$('loginButton').disabled=true;say('loginMessage','正在登入…');
+  e.preventDefault();if(signingIn||authCheck)return;signingIn=true;$('loginButton').disabled=true;say('loginMessage','正在登入…');
   try {
     const {data,error}=await timeout(db.auth.signInWithPassword({
       email:$('email').value.trim(),password:$('password').value
@@ -361,7 +368,10 @@ startApp();
     $('loginButton').disabled=false;signingIn=false;
   }
  });
- $('logoutButton').addEventListener('click',async()=>{try{const {error}=await timeout(db.auth.signOut());if(error)throw error;currentUser=null;students=[];classes=[];enrollments=[];classesLoaded=false;resetForm();resetClassForm();clearAttendanceView();clearMakeupState();clearTuitionState();show('login');}catch(err){alert('登出失敗：'+errorText(err));}});
+ $('logoutButton').addEventListener('click',async()=>{try{
+   const {error}=await timeout(db.auth.signOut({scope:'local'}));if(error)throw error;
+   if(currentUser)clearSignedInState();
+ }catch(err){alert('登出失敗：'+errorText(err));}});
  $('refreshButton').addEventListener('click',loadStudents);
  $('searchStudents').addEventListener('input',displayStudents);
  $('filterStatus').addEventListener('change',displayStudents);
@@ -432,8 +442,10 @@ startApp();
    if(!classesLoaded){$('classList').textContent='班別資料正在載入，請稍候…';$('classCount').textContent='';}
    say('classListMessage','正在讀取班別…');
    try{
+     const user=currentUser;
      const newClasses=await fetchAll('classes',classFields);
      const newEnrollments=await fetchAll('student_classes','id,student_id,class_id,joined_on,left_on');
+     if(currentUser!==user)return;
      classes=newClasses;enrollments=newEnrollments;classesLoaded=true;updateEnrollmentOptions();updateAttendanceClassOptions();displayClasses();say('classListMessage','班別及報讀資料已更新。',true);
    }catch(err){
      // Keep the last successful roster; a transient failure must not look like deleted data.
@@ -1293,7 +1305,18 @@ startApp();
   }catch(err){
    say('studentMessage', '儲存未能確認：'+errorText(err)+' 如遇逾時，請先重新整理名單確認是否已儲存，避免重複新增。');
   }finally{savingStudent=false;$('saveButton').disabled=false;$('cancelButton').disabled=false;}
- });;
+ });
+ db.auth.onAuthStateChange(event=>{
+   // Do not await Supabase calls inside its auth callback.
+   if(event==='SIGNED_OUT'){
+     clearSignedInState();$('retrySession').hidden=true;say('loginMessage','');
+   }
+   if((event==='SIGNED_IN'||event==='TOKEN_REFRESHED')&&!currentUser&&!signingIn){
+     setTimeout(()=>{if(!currentUser&&!signingIn)void refreshAuth();},0);
+   }
+ });
+ onStudentRosterLoaded=()=>{updateEnrollmentOptions();if(classesLoaded)displayClasses();};
+ void refreshAuth();
 }
 </script>
 </body>
